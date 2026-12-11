@@ -44,7 +44,7 @@ and append uses the existing log block framing. Runnable examples are in
 | Handle | Output | Flink operations |
 |---|---|---|
 | `CreateHandle` | New Parquet base file | Plain inserts, inserts into new groups during upsert, and partition or table overwrite |
-| `MergeHandle` | A base file rewritten from a caller-selected slice | COW upsert, `UPDATE`, and `DELETE` |
+| `MergeHandle` | A base file for a caller-selected slice or a new COW group | COW upsert, `UPDATE`, and `DELETE` |
 | `AppendHandle` | New log file with data and delete blocks | MOR inserts into log files, `UPDATE`, and `DELETE` |
 
 ## Shared contract
@@ -109,8 +109,12 @@ rows needs no create handle.
 
 ## Merge
 
-A merge handle requires a base-file path and rejects a slice with log files.
-The base may come from an earlier committed instant or from an earlier flush
+A merge handle accepts a COW slice with a base file. Use
+`with_empty_file_group()` to apply mutations to a fresh COW group. The caller
+uses a CREATE marker for its output. Precombine selects one winner per key.
+Deletes of absent keys produce no output.
+
+An existing base may come from an earlier committed instant or from an earlier flush
 in the same instant. For a same-instant rewrite, `build()` derives the
 next output token from the base filename. A matching bare token becomes
 `writeToken-0`. A matching `writeToken-N` becomes `writeToken-(N+1)`.
@@ -138,8 +142,8 @@ the log version and advances it when rolling over within the same instant.
 Data blocks use Parquet. The caller chooses a create handle for inserts that
 must land in a base file.
 
-Across all batches in one handle, append reduces each key to its winning
-operation using the table's merge mode and ordering rules, including
-tie-breaking. It then emits at most one data block followed by at most one
-delete block for the flush. Alternating operations on different keys go
-into the same data and delete blocks.
+By default, append reduces each key to its winning operation across all
+batches using the table's merge mode and ordering rules. Call
+`with_precombine(false)` to keep every input mutation, as Flink does when
+`write.precombine` is disabled. Each flush emits up to one Parquet data block
+followed by one delete block.

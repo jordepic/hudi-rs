@@ -431,8 +431,8 @@ impl CreateHandle {
     }
 }
 
-/// Stages one COW rewrite of a caller-supplied base file, including a base
-/// file staged by an earlier flush of the same instant and task attempt.
+/// Stages COW mutations for a caller-assigned group, including a rewrite
+/// of a base file staged by an earlier flush of the same instant and task attempt.
 ///
 /// # Example
 /// ```
@@ -494,7 +494,7 @@ pub struct MergeHandle {
 }
 
 impl MergeHandle {
-    /// Start building a rewrite handle for an existing COW base file.
+    /// Start building a mutation handle for a COW file group.
     pub fn builder(base_uri: impl Into<String>) -> WriteHandleBuilder<Self> {
         WriteHandleBuilder::new(base_uri)
     }
@@ -535,10 +535,9 @@ impl MergeHandle {
             return Ok(None);
         };
         let staged = self.staged;
-        let base = staged
-            .base
-            .clone()
-            .ok_or_else(|| write_error("MergeHandle requires a base file"))?;
+        let Some(base) = staged.base.clone() else {
+            return Self::stage_new_group(staged, incoming).await;
+        };
         let reader = FileGroupReader::from_storage(staged.configs.clone(), staged.storage.clone())?
             .with_data_schema(staged.physical_schema());
         let slice = FileSlice::new(base.clone(), staged.partition.clone());
@@ -559,7 +558,8 @@ impl MergeHandle {
         let ordering = staged.ordering.clone();
         let out_name = staged.file_name.clone();
         let (output, merged) = tokio::task::spawn_blocking(move || {
-            let incoming = take_batch(&incoming, &winning_rows(&incoming, &ordering)?)?;
+            let winners = winning_rows(&incoming, &ordering)?;
+            let incoming = take_selected(incoming, &winners)?;
             let plan = MergePlan {
                 partition: slice.partition_path.clone(),
                 file_id: base.file_id.clone(),
@@ -603,6 +603,42 @@ impl MergeHandle {
         stat.num_inserts = Some(output.inserted as i64);
         stat.num_update_writes = Some(output.matched as i64);
         stat.num_deletes = Some(output.marker_deletes as i64);
+        Ok(Some(WriteStatus { stat }))
+    }
+
+    async fn stage_new_group(
+        staged: StagedWrite,
+        incoming: RecordBatch,
+    ) -> Result<Option<WriteStatus>> {
+        let ordering = staged.ordering.clone();
+        let batch = tokio::task::spawn_blocking(move || {
+            let (data, _) = select_mutations(&incoming, Some(&ordering))?;
+            if data.is_empty() {
+                return Ok::<_, CoreError>(None);
+            }
+            Ok(Some(take_selected(incoming, &data)?))
+        })
+        .await
+        .map_err(|e| write_error(format!("staged merge task failed: {e}")))??;
+        let Some(batch) = batch else {
+            return Ok(None);
+        };
+        let rows = batch.num_rows() as i64;
+        let batch = staged.output_batch(&batch)?;
+        let mut writer = staged.base_writer()?;
+        let encoded = tokio::task::spawn_blocking(move || {
+            writer.write(&batch)?;
+            writer.finish_parquet(false)
+        })
+        .await
+        .map_err(|e| write_error(format!("merge encoding task failed: {e}")))??;
+        let mut stat = staged.put(encoded.into_bytes()).await?;
+        stat.prev_commit = Some("null".into());
+        stat.base_file = Some(staged.file_name);
+        stat.num_writes = Some(rows);
+        stat.num_inserts = Some(rows);
+        stat.num_update_writes = Some(0);
+        stat.num_deletes = Some(0);
         Ok(Some(WriteStatus { stat }))
     }
 }
@@ -656,6 +692,7 @@ pub struct AppendHandle {
     batches: Option<Vec<RecordBatch>>,
     estimated_size: usize,
     version: i32,
+    precombine: bool,
 }
 
 impl AppendHandle {
@@ -664,10 +701,11 @@ impl AppendHandle {
         WriteHandleBuilder::new(base_uri)
     }
 
-    fn new(staged: StagedWrite, version: i32) -> Self {
+    fn new(staged: StagedWrite, version: i32, precombine: bool) -> Self {
         Self {
             staged,
             version,
+            precombine,
             batches: Some(Vec::new()),
             estimated_size: 0,
         }
@@ -706,19 +744,20 @@ impl AppendHandle {
         let batch = collect_mutations(self.batches)?
             .ok_or_else(|| write_error("cannot finish an empty log file"))?;
         let staged = self.staged;
-        let ordering = staged.ordering.clone();
+        let ordering = self.precombine.then(|| staged.ordering.clone());
         let (batch, data, deletes) = tokio::task::spawn_blocking(move || {
-            let markers = delete_marker_rows(&batch);
-            let (deletes, data): (Vec<_>, Vec<_>) = winning_rows(&batch, &ordering)?
-                .into_iter()
-                .partition(|row| markers[*row as usize]);
+            let (data, deletes) = select_mutations(&batch, ordering.as_deref())?;
             Ok::<_, CoreError>((batch, data, deletes))
         })
         .await
         .map_err(|e| write_error(format!("append merge task failed: {e}")))??;
         let mut bytes = Vec::new();
         if !data.is_empty() {
-            let batch = staged.output_batch(&take_batch(&batch, &data)?)?;
+            let batch = if data.len() == batch.num_rows() {
+                staged.output_batch(&batch)?
+            } else {
+                staged.output_batch(&take_batch(&batch, &data)?)?
+            };
             let schema = arrow_schema_to_avro_json(batch.schema().as_ref())?;
             let mut writer = ParquetFileWriter::for_log_block(batch.schema())
                 .with_resolved_options(staged.configs.as_options())
@@ -760,6 +799,28 @@ impl AppendHandle {
         stat.total_log_files = Some(1);
         stat.total_log_blocks = Some(i64::from(!data.is_empty()) + i64::from(!deletes.is_empty()));
         Ok(WriteStatus { stat })
+    }
+}
+
+fn select_mutations(
+    batch: &RecordBatch,
+    ordering: Option<&[String]>,
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    let markers = delete_marker_rows(batch);
+    let is_data = |row: &u32| !markers[*row as usize];
+    match ordering {
+        Some(ordering) => Ok(winning_rows(batch, ordering)?
+            .into_iter()
+            .partition(is_data)),
+        None => Ok((0..batch.num_rows() as u32).partition(is_data)),
+    }
+}
+
+fn take_selected(batch: RecordBatch, rows: &[u32]) -> Result<RecordBatch> {
+    if rows.len() == batch.num_rows() {
+        Ok(batch)
+    } else {
+        take_batch(&batch, rows)
     }
 }
 

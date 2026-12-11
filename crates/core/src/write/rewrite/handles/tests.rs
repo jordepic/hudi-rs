@@ -583,3 +583,66 @@ async fn test_invalid_input_cannot_publish_an_earlier_valid_batch() -> Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn test_merge_can_apply_mutations_to_a_new_cow_group() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = group(MergeHandle::builder(URI), &store)
+        .with_instant_time(FIRST)
+        .with_resolved_options(OPTIONS.into_iter().chain([
+            ("hoodie.record.merge.mode", "EVENT_TIME_ORDERING"),
+            ("hoodie.table.ordering.fields", "time"),
+        ]))
+        .with_empty_file_group()
+        .build()?;
+    let output = handle.path().to_owned();
+    handle
+        .write(&batch(
+            &["a", "a", "b", "b", "absent"],
+            &[Some(13), Some(12), Some(25), None, None],
+            &[Some(3), Some(2), Some(5), Some(5), None],
+            &[false, false, false, true, true],
+        ))
+        .await?;
+    let stat = handle.close().await?.unwrap();
+    assert_eq!(stat.stat().num_inserts, Some(1));
+    assert_eq!(stat.stat().num_deletes, Some(0));
+    assert_eq!(stat.stat().prev_commit.as_deref(), Some("null"));
+    let rows = read_base(&store, &output).await?;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(string_column(&rows, "_hoodie_record_key")?.value(0), "a");
+    assert_eq!(
+        rows.column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        13
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_append_can_keep_all_mutations_in_flushed_blocks() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(FIRST)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_precombine(false)
+        .build()?;
+    handle
+        .write(&batch(
+            &["a", "a", "a"],
+            &[Some(13), None, Some(16)],
+            &[Some(3), Some(5), Some(6)],
+            &[false, true, false],
+        ))
+        .await?;
+    let stat = handle.close().await?;
+    assert_eq!(stat.stat().num_writes, Some(2));
+    assert_eq!(stat.stat().num_deletes, Some(1));
+    assert_eq!(stat.stat().total_log_blocks, Some(2));
+    Ok(())
+}
