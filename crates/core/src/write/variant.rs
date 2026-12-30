@@ -23,7 +23,7 @@ use crate::schema::variant::contains_variant;
 use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::{ArrowSchemaConverter, arrow_writer::ArrowWriterOptions};
-use parquet::basic::LogicalType;
+use parquet::basic::{LogicalType, Type as PhysicalType};
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
 use parquet::variant::{VariantArray, VariantType, shred_variant};
@@ -169,27 +169,50 @@ pub(super) fn validate(field: &Field, column: &ArrayRef) -> Result<()> {
 pub(super) fn writer_options(
     schema: &Schema,
     props: WriterProperties,
+    fixed_decimals: bool,
 ) -> Result<ArrowWriterOptions> {
     let options = ArrowWriterOptions::new().with_properties(props);
-    if !schema.fields().iter().any(|f| contains_variant(f)) {
+    if !fixed_decimals && !schema.fields().iter().any(|f| contains_variant(f)) {
         return Ok(options);
     }
     let converted = ArrowSchemaConverter::new().convert(schema)?;
     Ok(
-        options.with_parquet_schema(SchemaDescriptor::new(variant_v1(
+        options.with_parquet_schema(SchemaDescriptor::new(physical_schema(
             &converted.root_schema_ptr(),
+            fixed_decimals,
         )?)),
     )
 }
 
-// Arrow 59 omits specification_version; parquet-java interprets that as zero,
-// while Spark's Variant reader accepts version 1. Keep the standard annotation
-// and its encoding version explicit without changing physical fields or levels.
-fn variant_v1(node: &TypePtr) -> Result<TypePtr> {
+fn physical_schema(node: &TypePtr, fixed_decimals: bool) -> Result<TypePtr> {
+    let info = node.get_basic_info();
     if node.is_primitive() {
+        if fixed_decimals
+            && matches!(
+                node.get_physical_type(),
+                PhysicalType::INT32 | PhysicalType::INT64
+            )
+            && let Some(LogicalType::Decimal(decimal)) = info.logical_type_ref()
+        {
+            // Integer-backed decimals have at most 18 digits. Count the magnitude
+            // bits for the largest value and add a bit for its sign.
+            let max_value = 10_u64.pow(decimal.precision as u32) - 1;
+            let length = (u64::BITS - max_value.leading_zeros() + 1).div_ceil(8);
+            let fixed =
+                Type::primitive_type_builder(info.name(), PhysicalType::FIXED_LEN_BYTE_ARRAY)
+                    .with_length(length as i32)
+                    .with_repetition(info.repetition())
+                    .with_id(info.has_id().then(|| info.id()))
+                    .with_logical_type(Some(LogicalType::decimal(decimal.scale, decimal.precision)))
+                    .with_precision(decimal.precision)
+                    .with_scale(decimal.scale)
+                    .build()?;
+            return Ok(Arc::new(fixed));
+        }
         return Ok(node.clone());
     }
-    let info = node.get_basic_info();
+    // Arrow 59 omits specification_version. parquet-java interprets that as zero,
+    // while Spark's Variant reader accepts version 1.
     let logical = match info.logical_type_ref() {
         Some(LogicalType::Variant(version)) if version.specification_version.is_none() => {
             Some(LogicalType::variant(Some(1)))
@@ -199,7 +222,7 @@ fn variant_v1(node: &TypePtr) -> Result<TypePtr> {
     let fields = node
         .get_fields()
         .iter()
-        .map(variant_v1)
+        .map(|field| physical_schema(field, fixed_decimals))
         .collect::<Result<Vec<_>>>()?;
     let mut builder = Type::group_type_builder(info.name())
         .with_converted_type(info.converted_type())

@@ -141,6 +141,9 @@ impl ParquetFileWriterBuilder {
     }
 
     /// Set the resolved table and write options. Defaults are used for absent options.
+    ///
+    /// Set `hoodie.parquet.write.fixed.decimal=true` for readers that require fixed-length
+    /// byte-array storage for decimals of every precision.
     pub fn with_resolved_options<I, K, V>(mut self, options: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -183,6 +186,9 @@ impl ParquetFileWriterBuilder {
             parquet_writer_props(&self.configs),
             bloom,
             self.collect_column_ranges,
+            self.configs
+                .get_raw("hoodie.parquet.write.fixed.decimal")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         )
     }
 }
@@ -206,9 +212,10 @@ impl ParquetFileWriter {
         properties: WriterProperties,
         bloom: Option<BloomFilterConfig>,
         collect_column_ranges: bool,
+        fixed_decimals: bool,
     ) -> Result<Self> {
         Ok(Self {
-            writer: Some(new_parquet_writer(&schema, properties)?),
+            writer: Some(new_parquet_writer(&schema, properties, fixed_decimals)?),
             schema,
             key_footer: bloom.as_ref().map(RecordKeyFooter::new),
             collect_column_ranges,
@@ -274,11 +281,12 @@ fn invalidated_writer() -> CoreError {
 fn new_parquet_writer(
     schema: &SchemaRef,
     properties: WriterProperties,
+    fixed_decimals: bool,
 ) -> Result<ArrowWriter<Vec<u8>>> {
     Ok(ArrowWriter::try_new_with_options(
         Vec::new(),
         schema.clone(),
-        super::variant::writer_options(schema.as_ref(), properties)?,
+        super::variant::writer_options(schema.as_ref(), properties, fixed_decimals)?,
     )?)
 }
 
@@ -491,7 +499,8 @@ pub(crate) async fn encode_parquet(
     let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
     if encodes_in_one_job(&props, rows, num_fields) {
         let encode = move || {
-            let mut writer = ParquetFileWriter::with_bloom(schema, props, bloom, collect_ranges)?;
+            let mut writer =
+                ParquetFileWriter::with_bloom(schema, props, bloom, collect_ranges, false)?;
             for batch in &batches {
                 writer.write(batch)?;
             }
@@ -502,7 +511,8 @@ pub(crate) async fn encode_parquet(
             .pop()
             .ok_or_else(|| CoreError::Write("parquet file was not encoded".to_string()));
     }
-    let (file, column_writers) = new_parquet_writer(&schema, props)?.into_serialized_writer()?;
+    let (file, column_writers) =
+        new_parquet_writer(&schema, props, false)?.into_serialized_writer()?;
     let mut leaves_per_field = vec![0usize; num_fields];
     for leaf in 0..file.schema_descr().num_columns() {
         leaves_per_field[file.schema_descr().get_column_root_idx(leaf)] += 1;
@@ -690,6 +700,63 @@ mod tests {
     fn test_parquet_file_writer_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<ParquetFileWriter>();
+    }
+
+    #[test]
+    fn test_fixed_decimal_encoding_round_trips() -> Result<()> {
+        use arrow_array::Decimal128Array;
+        use parquet::basic::{LogicalType, Type};
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "small",
+                Arc::new(
+                    Decimal128Array::from(vec![Some(-9_999), None, Some(9_999)])
+                        .with_precision_and_scale(4, 2)?,
+                ) as ArrayRef,
+            ),
+            (
+                "medium",
+                Arc::new(
+                    Decimal128Array::from(vec![
+                        Some(-999_999_999_999),
+                        None,
+                        Some(999_999_999_999),
+                    ])
+                    .with_precision_and_scale(12, 3)?,
+                ) as ArrayRef,
+            ),
+        ])?;
+        for (fixed, physical_types) in [
+            ("false", [Type::INT32, Type::INT64]),
+            ("true", [Type::FIXED_LEN_BYTE_ARRAY; 2]),
+        ] {
+            let mut writer = ParquetFileWriter::for_base_file(batch.schema())
+                .with_resolved_options([
+                    ("hoodie.populate.meta.fields", "false"),
+                    ("hoodie.parquet.write.fixed.decimal", fixed),
+                ])
+                .build()?;
+            writer.write(&batch)?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(
+                writer.finish()?.into_bytes(),
+            ))?;
+            for ((column, physical), (scale, precision)) in reader
+                .parquet_schema()
+                .columns()
+                .iter()
+                .zip(physical_types)
+                .zip([(2, 4), (3, 12)])
+            {
+                assert_eq!(column.physical_type(), physical);
+                assert_eq!(
+                    column.logical_type_ref(),
+                    Some(&LogicalType::decimal(scale, precision))
+                );
+            }
+            assert_eq!(reader.build()?.next().unwrap()?, batch);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1115,7 +1182,7 @@ mod tests {
         let mut reference = ArrowWriter::try_new_with_options(
             Vec::new(),
             schema.clone(),
-            crate::write::variant::writer_options(schema.as_ref(), props.clone())?,
+            crate::write::variant::writer_options(schema.as_ref(), props.clone(), false)?,
         )?;
         for batch in &batches {
             reference.write(batch)?;
