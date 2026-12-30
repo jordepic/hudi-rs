@@ -904,6 +904,12 @@ fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Res
         }
         DataType::Binary | DataType::LargeBinary => Ok("\"bytes\"".to_string()),
         DataType::Date32 => Ok("{\"type\":\"int\",\"logicalType\":\"date\"}".to_string()),
+        DataType::Time32(arrow_schema::TimeUnit::Millisecond) => {
+            Ok(serde_json::json!({"type": "int", "logicalType": "time-millis"}).to_string())
+        }
+        DataType::Time64(arrow_schema::TimeUnit::Microsecond) => {
+            Ok(serde_json::json!({"type": "long", "logicalType": "time-micros"}).to_string())
+        }
         DataType::Timestamp(unit, tz) => {
             // A timezone-less Arrow timestamp is Spark's TimestampNTZType,
             // which maps to Avro local-timestamp-*; mapping it to the
@@ -1473,6 +1479,8 @@ mod tests {
             Field::new("ls", DataType::LargeUtf8, false),
             Field::new("bin", DataType::Binary, false),
             Field::new("d", DataType::Date32, false),
+            Field::new("time_ms", DataType::Time32(TimeUnit::Millisecond), false),
+            Field::new("time_us", DataType::Time64(TimeUnit::Microsecond), false),
             Field::new(
                 "ts_ms",
                 DataType::Timestamp(TimeUnit::Millisecond, None),
@@ -1497,7 +1505,7 @@ mod tests {
         let json = arrow_schema_to_avro_json(&schema).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let fields = value["fields"].as_array().unwrap();
-        assert_eq!(fields.len(), 15);
+        assert_eq!(fields.len(), 17);
         let type_of = |name: &str| -> serde_json::Value {
             fields
                 .iter()
@@ -1511,6 +1519,14 @@ mod tests {
         assert_eq!(type_of("i16")[0], serde_json::json!("null"));
         assert_eq!(type_of("i64"), serde_json::json!("long"));
         assert_eq!(type_of("d")["logicalType"], "date");
+        assert_eq!(
+            type_of("time_ms"),
+            serde_json::json!({"type": "int", "logicalType": "time-millis"})
+        );
+        assert_eq!(
+            type_of("time_us"),
+            serde_json::json!({"type": "long", "logicalType": "time-micros"})
+        );
         // Timezone-less == Spark TimestampNTZType == Avro local-timestamp-*.
         assert_eq!(type_of("ts_ms")["logicalType"], "local-timestamp-millis");
         assert_eq!(type_of("ts_us")["logicalType"], "timestamp-micros");
